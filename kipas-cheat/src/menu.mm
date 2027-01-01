@@ -342,6 +342,8 @@ static NSString* kSavedFrameKey = @"kipas.button.frame";
 - (void)runProbe {
     // Seconds of memory walking — never on the main queue.
     self.statusLabel.text = @"probing… (result goes to kipas_cheat.log)";
+    kipas_hook_install();
+    kipas_hook_dump();   // the hook is armed the whole time; dumping here means one tap is enough
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         kipas_probe("menu-button");
     });
@@ -367,6 +369,7 @@ static NSString* kSavedFrameKey = @"kipas.button.frame";
     Engine::Status s = engine().status();
 
     NSString* state = nil;
+    const size_t seen = kipas_hook_distinct();
     if (kipas_probe_running()) {
         state = @"PROBE RUNNING — do not touch, wait";
     } else {
@@ -377,13 +380,11 @@ static NSString* kSavedFrameKey = @"kipas.button.frame";
     }
 
     if (state) {
-        self.statusLabel.text = [NSString stringWithFormat:@"%@\nengine:%s  ball:%d", state,
-                                                           s.unity_bound ? "unity" : "glu(no bridge)",
-                                                           s.ball_found];
+        self.statusLabel.text = [NSString stringWithFormat:@"%@\nhook armed · %zu keys · ball:%d", state,
+                                                           seen, s.ball_found];
     } else {
-        self.statusLabel.text = [NSString stringWithFormat:@"engine:%s  player:%d ball:%d\ndribble:%d rules:%d\n%@",
-                                 s.unity_bound ? "unity" : "glu(no bridge)", s.player_found, s.ball_found,
-                                 s.dribble_ready, s.rules_applied,
+        self.statusLabel.text = [NSString stringWithFormat:@"hook armed · %zu keys · ball:%d\nrules:%d %@",
+                                 seen, s.ball_found, s.rules_applied,
                                  s.detail.empty() ? @"" : [NSString stringWithUTF8String:s.detail.c_str()]];
     }
 
