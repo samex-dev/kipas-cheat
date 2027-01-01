@@ -18,6 +18,7 @@
 #include "klog.hpp"
 
 #if defined(__APPLE__)
+#include <mach-o/dyld.h>   // _dyld_get_image_vmaddr_slide — the stub provides it for host builds
 #include <mach/mach.h>
 #include <mach/vm_region.h>
 #endif
@@ -190,6 +191,142 @@ void probe_key(const char* key, uint64_t deadline) {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// v12: the entry-array scan.
+//
+// Log 4 finally gave us a caller: `name == BALL_CONTROL_SPEED from 0x2067c50 via
+// 0x2dd5148`. Disassembling that pair settles the layout:
+//
+//   0x2067c18  lookup(this=x0, wanted=x1)
+//        ldp x8,x9,[x0,#0x158]      begin/end of a 16-byte-stride array
+//        ...
+//        bl  0x4e793d4              strcmp(entry->name, wanted)
+//        cbz w0  ->  mov x0,x0 ; ldr x0,[x21]  ; ret    // x21 = entry+8
+//
+// So an entry is { char* name; void* value; } and the resolver RETURNS entry->value.
+// The name strings themselves live in __cstring (not on the heap), which is why
+// searching the heap for the text found nothing. We search for PONTERS to the text
+// instead, then follow entry+8 and dump whatever the game considers the value.
+// Read-only: this cannot corrupt a match.
+// ---------------------------------------------------------------------------
+
+struct Target {
+    const char* name;
+    uint64_t off;   // file offset of the string == (vma - 0x100000000)
+};
+
+// Offsets verified against the extracted binary (find of the literal in __cstring).
+// __cstring holds a couple of these twice; both copies are scanned because we cannot tell
+// from the log which literal the caller passed.
+const Target kEntryTargets[] = {
+    {"BALL_CONTROL_SPEED", 0x56f08bc},
+    {"BALL_CONTROL_SPEED#2", 0x56f0ad2},
+    {"DRIBBLE_KNOCK_ON", 0x57077f8},
+    {"FAKESHOT", 0x5705171},
+    {"DRIBBLE_TRAP", 0x572ef47},
+    {"HARD_TACKLE", 0x56f0872},
+    {"HARD_TACKLE#2", 0x5715749},
+};
+const size_t kEntryTargetCount = sizeof(kEntryTargets) / sizeof(kEntryTargets[0]);
+const size_t kMaxEntryHits = 6;
+
+#if defined(__APPLE__)
+uint64_t image_absolute(uint64_t off) {
+    return (uint64_t)(_dyld_get_image_vmaddr_slide(0) + 0x100000000ULL) + off;
+}
+
+bool read_mem(uint64_t addr, void* dst, size_t len) {
+    vm_size_t got = 0;
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)addr, len, (vm_address_t)dst, &got) ==
+               KERN_SUCCESS && got == len;
+}
+
+// Reads a C string the game owns. Bounded: a bad pointer must not walk off a page.
+bool read_cstr(uint64_t addr, char* out, size_t max) {
+    if (!addr || max < 2) return false;
+    out[0] = 0;
+    uint8_t buf[64];
+    const size_t want = max < sizeof(buf) ? max : sizeof(buf);
+    if (!read_mem(addr, buf, want)) return false;
+    size_t i = 0;
+    for (; i + 1 < want && buf[i]; ++i) out[i] = (char)buf[i];
+    out[i] = 0;
+    return i > 0;
+}
+
+void probe_entries(uint64_t deadline) {
+    uint64_t addrs[kEntryTargetCount];
+    for (size_t i = 0; i < kEntryTargetCount; ++i) addrs[i] = image_absolute(kEntryTargets[i].off);
+
+    struct RawHit {
+        uint64_t addr;
+        size_t target;
+    };
+    RawHit hits[kEntryTargetCount * kMaxEntryHits];
+    size_t hit_count[kEntryTargetCount] = {};
+
+    for_each_region(deadline, true, [&](vm_address_t base, const uint8_t* data, size_t len,
+                                        uint32_t) -> bool {
+        if (len < 32) return false;
+        const uint64_t* w = reinterpret_cast<const uint64_t*>(data);
+        const size_t n = len / sizeof(uint64_t);
+        for (size_t i = 0; i + 1 < n; ++i) {
+            const uint64_t v = w[i];
+            for (size_t t = 0; t < kEntryTargetCount; ++t) {
+                if (v != addrs[t]) continue;
+                if (hit_count[t] < kMaxEntryHits) {
+                    hits[t * kMaxEntryHits + hit_count[t]] = {(uint64_t)base + i * 8, t};
+                }
+                ++hit_count[t];
+                break;
+            }
+        }
+        return false;
+    });
+
+    for (size_t t = 0; t < kEntryTargetCount; ++t) {
+        const size_t shown = hit_count[t] < kMaxEntryHits ? hit_count[t] : kMaxEntryHits;
+        kipas_log("probe: entry %-24s hits=%zu", kEntryTargets[t].name, hit_count[t]);
+        for (size_t h = 0; h < shown; ++h) {
+            const uint64_t entry = hits[t * kMaxEntryHits + h].addr;
+            uint64_t pair[2] = {0, 0};
+            if (!read_mem(entry, pair, sizeof(pair))) {
+                kipas_log("probe:   entry 0x%llx unreadable", (unsigned long long)entry);
+                continue;
+            }
+            const uint64_t value = pair[1];
+            kipas_log("probe:   entry 0x%llx name=0x%llx value=0x%llx",
+                      (unsigned long long)entry, (unsigned long long)pair[0],
+                      (unsigned long long)value);
+
+            // neighbours: the table is a contiguous array, its order names the gameplay group
+            for (int k = -2; k <= 2; ++k) {
+                if (k == 0) continue;
+                uint64_t nptr = 0;
+                if (!read_mem(entry + (uint64_t)(k * 16), &nptr, 8) || !nptr) continue;
+                char nm[48];
+                if (read_cstr(nptr, nm, sizeof(nm))) {
+                    kipas_log("probe:   entry %+d -> %s", k, nm);
+                }
+            }
+
+            if (!value) continue;
+            uint8_t dump[96] = {};
+            if (read_mem(value, dump, sizeof(dump))) {
+                hex_dump("value", value, dump, sizeof(dump));
+                dump_numbers(value, dump, sizeof(dump));
+            } else {
+                // some values are static consts in __DATA; a failed read is still information
+                uint8_t small[16] = {};
+                if (read_mem(value, small, sizeof(small))) hex_dump("value", value, small, sizeof(small));
+                else kipas_log("probe:   value 0x%llx unreadable", (unsigned long long)value);
+            }
+        }
+    }
+}
+#endif  // __APPLE__
+
 #endif  // __APPLE__
 
 }  // namespace
@@ -213,6 +350,12 @@ extern "C" void kipas_probe(const char* tag) {
             break;
         }
         probe_key(key, deadline);
+    }
+    if (kipas::now_ms() < deadline) {
+        kipas_log("probe: ===== entry arrays =====");
+        probe_entries(deadline);
+    } else {
+        kipas_log("probe: out of time before entry scan");
     }
 #else
     (void)deadline;
