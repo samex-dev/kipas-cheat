@@ -229,6 +229,11 @@ extern "C" void kipas_hook_install(void) {
 #endif
 }
 
+extern "C" size_t kipas_hook_distinct(void) {
+    std::lock_guard<std::mutex> lk(g_mtx);
+    return g_entries;
+}
+
 extern "C" void kipas_hook_dump(void) {
     std::lock_guard<std::mutex> lk(g_mtx);
     kipas_log("hook: calls=%llu  distinct=%zu  overflowed=%llu",
