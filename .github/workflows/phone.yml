@@ -1,5 +1,5 @@
-# Paste this as: .github/workflows/phone.yml   (v2 — Theos setup is inline, no script from the zip)
-# Unpacks kipas-cheat-repo.zip from the repo root. Builds on a free GitHub macOS runner.
+# Paste this as: .github/workflows/phone.yml   (v3 — runner matrix, every macOS image)
+# Unpacks kipas-cheat-repo.zip from the repo root. One job per runner label.
 name: kipas
 
 on:
@@ -13,10 +13,43 @@ on:
         description: "direct download link to KIPAS_FC.ipa (needed for dump and patched-ipa)"
         required: false
         default: ""
+      targets:
+        description: "comma-separated runners — macos-latest,macos-26,macos-15,macos-14,macos-13,ubuntu-latest"
+        required: false
+        default: "macos-latest,macos-26,macos-15,macos-14"
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.p.outputs.matrix }}
+    steps:
+      - id: p
+        name: Expand runner list
+        env:
+          MODE: ${{ inputs.mode }}
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          set -euo pipefail
+          python3 - "$GITHUB_OUTPUT" <<'PY'
+          import json, os, sys
+          mode = (os.environ.get("MODE") or "build-dylib").strip()
+          raw = (os.environ.get("TARGETS") or "").strip() or "macos-latest,macos-26,macos-15,macos-14"
+          labels = [x.strip() for x in raw.split(",") if x.strip()]
+          if mode == "dump":
+              labels = ["ubuntu-latest"]   # the names live in the binary, not on a Mac
+          with open(sys.argv[1], "a") as fh:
+              fh.write("matrix=" + json.dumps(labels) + "\n")
+          print("mode:", mode, "-> runners:", labels)
+          PY
+
   go:
-    runs-on: macos-latest
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -43,7 +76,33 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-path || true
           make -v | head -n1 || true
           python3 -V || true
-          git --version || true
+
+      # ---- macOS: native Theos (Xcode clang + theos ldid) ------------------
+      - name: Set up Theos (macOS)
+        if: runner.os == 'macOS' && inputs.mode != 'dump'
+        run: |
+          set -euo pipefail
+          export THEOS="$HOME/theos"
+          if [ ! -d "$THEOS/makefiles" ]; then
+            git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+          fi
+          chmod +x "$THEOS"/bin/* 2>/dev/null || true
+          if [ ! -d "$THEOS/sdks" ] || [ -z "$(ls -A "$THEOS/sdks" 2>/dev/null)" ]; then
+            git clone --depth 1 https://github.com/theos/sdks.git "$THEOS/sdks"
+          fi
+          if [ ! -x "$THEOS/bin/ldid" ]; then
+            for cand in ldid_macosx_arm64 ldid_macosx_x86_64; do
+              if [ -x "$THEOS/bin/$cand" ]; then ln -sf "$cand" "$THEOS/bin/ldid"; echo "ldid -> $cand"; break; fi
+            done
+          fi
+          echo "SDKs:"; ls "$THEOS/sdks"
+          "$THEOS/bin/ldid" -v 2>&1 | head -n1 || echo "ldid not runnable"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+
+      # ---- Linux: cross toolchain ------------------------------------------
+      - name: Set up Theos toolchain (Linux)
+        if: runner.os == 'Linux' && inputs.mode != 'dump'
+        uses: Randomblock1/theos-action@v1
 
       - uses: actions/setup-dotnet@v4
         if: inputs.mode == 'dump'
@@ -84,29 +143,9 @@ jobs:
           set -euo pipefail
           exec > >(tee "$GITHUB_WORKSPACE/build.log") 2>&1
           cd "$SRC"
-
-          export THEOS="$HOME/theos"
-          if [ ! -d "$THEOS/makefiles" ]; then
-            git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
-          fi
-          chmod +x "$THEOS"/bin/* 2>/dev/null || true
-
-          if [ ! -d "$THEOS/sdks" ] || [ -z "$(ls -A "$THEOS/sdks" 2>/dev/null)" ]; then
-            git clone --depth 1 https://github.com/theos/sdks.git "$THEOS/sdks"
-          fi
-          echo "SDKs:"; ls "$THEOS/sdks"
-
-          # Theos signs the dylib with ldid at link time; give it the right host binary.
-          if [ ! -x "$THEOS/bin/ldid" ]; then
-            for cand in ldid_macosx_arm64 ldid_macosx_x86_64 ldid; do
-              if [ -x "$THEOS/bin/$cand" ]; then ln -sf "$cand" "$THEOS/bin/ldid"; echo "ldid -> $cand"; break; fi
-            done
-          fi
-          "$THEOS/bin/ldid" -v 2>&1 | head -n1 || echo "ldid not runnable"
-
+          export THEOS="${THEOS:-$HOME/theos}"
           make clean || true
           make FINALPACKAGE=1 || make
-
           DYLIB=$(find .theos/obj -name 'KipasCheat.dylib' | head -n1)
           [ -n "$DYLIB" ] || { echo "::error::the build produced no dylib"; exit 1; }
           cp "$DYLIB" "$GITHUB_WORKSPACE/KipasCheat.dylib"
@@ -125,7 +164,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always() && inputs.mode != 'dump'
         with:
-          name: build-log
+          name: build-log-${{ matrix.runner }}
           path: build.log
           if-no-files-found: warn
 
@@ -139,13 +178,13 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: inputs.mode == 'build-dylib' || inputs.mode == 'patched-ipa'
         with:
-          name: KipasCheat-dylib
+          name: KipasCheat-dylib-${{ matrix.runner }}
           path: KipasCheat.dylib
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         if: inputs.mode == 'patched-ipa'
         with:
-          name: kipas-patched-ipa
+          name: kipas-patched-ipa-${{ matrix.runner }}
           path: kipas_patched.ipa
           if-no-files-found: error
