@@ -227,6 +227,17 @@ const Target kEntryTargets[] = {
     {"DRIBBLE_TRAP", 0x572ef47},
     {"HARD_TACKLE", 0x56f0872},
     {"HARD_TACKLE#2", 0x5715749},
+    // Log 6 opened a second, better door: these are PLAYER SKILL names, and one heap hit
+    // showed { name="BALL_CONTROL_SPEED", value=0x4 } — an integer, not a string. That looks
+    // like a live skill->level map, which is what makes a player able to perform trickster
+    // moves at all. Find the container and it beats tuning a physics number.
+    {"BALL_CONTROL_TRICKSTER", 0x56f08d8},
+    {"FINISHING_CLINICAL_FINISHER", 0x56f074e},
+    {"PASSING_TIKI_TAKA", 0x56f07db},
+    {"DEFENDING_STAND_TACKLE_MASTER", 0x56f084a},
+    {"PHYSICAL_ACCELERATOR", 0x56f090e},
+    {"SPEED_DRIBBLER", 0x56f08c9},
+    {"FANCY_FEET", 0x572ee3d},
 };
 const size_t kEntryTargetCount = sizeof(kEntryTargets) / sizeof(kEntryTargets[0]);
 const size_t kMaxEntryHits = 6;
@@ -406,6 +417,12 @@ void probe_entries(uint64_t deadline) {
             }
             int fwd = 0;
             while (fwd < 160 && entry_valid(entry + (uint64_t)(fwd * 16))) ++fwd;
+            if (fwd <= 2) {
+                // A lone node is not an array — it is a map entry. Its neighbourhood is the
+                // only way to see where name and level actually sit.
+                annotate_window(entry);
+                continue;
+            }
             kipas_log("probe:   array @0x%llx  %d entries  (target at +%d)", (unsigned long long)entry,
                       fwd, back);
             for (int k = 0; k < fwd; ++k) {
