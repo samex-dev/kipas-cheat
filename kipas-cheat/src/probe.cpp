@@ -331,6 +331,12 @@ void probe_entries(uint64_t deadline) {
 
 }  // namespace
 
+static std::atomic<long long> g_last_done{-1};
+
+extern "C" int kipas_probe_running(void) { return g_running.load() ? 1 : 0; }
+
+extern "C" long long kipas_probe_last_done_ms(void) { return g_last_done.load(); }
+
 extern "C" void kipas_probe(const char* tag) {
     // Six taps in a row must not start six scans — that alone can wedge a device.
     bool expected = false;
@@ -362,6 +368,8 @@ extern "C" void kipas_probe(const char* tag) {
     kipas_log("probe: host build — no process memory to walk");
 #endif
 
-    kipas_log("probe: ===== done in %llums =====", (unsigned long long)(kipas::now_ms() - t0));
+    const uint64_t took = kipas::now_ms() - t0;
+    kipas_log("probe: ===== done in %llums =====", (unsigned long long)took);
+    g_last_done.store((long long)took);
     g_running.store(false);
 }
