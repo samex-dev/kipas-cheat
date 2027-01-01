@@ -1,0 +1,8 @@
+input/*.ipa
+build/
+packages/
+.theos/
+work/
+test/_stage/
+test/*.ipa
+__pycache__/

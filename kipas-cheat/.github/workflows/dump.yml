@@ -1,0 +1,76 @@
+name: dump-il2cpp
+
+# Pulls UnityFramework + global-metadata.dat out of the IPA, runs Il2CppDumper on the runner,
+# and uploads dump.cs plus a filtered report. Run this FIRST — every name in
+# Documents/kipas_cheat.json comes from here.
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Direct download URL for the decrypted KIPAS_FC.ipa (blank => ./input/KIPAS_FC.ipa)"
+        required: false
+        default: ""
+
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Obtain IPA
+        run: |
+          set -euo pipefail
+          mkdir -p input
+          if [ -n "${{ inputs.ipa_url }}" ]; then
+            curl -fSL --retry 3 -o input/KIPAS_FC.ipa "${{ inputs.ipa_url }}"
+          fi
+          test -f input/KIPAS_FC.ipa || { echo "::error::no IPA provided"; exit 1; }
+          ls -lh input/KIPAS_FC.ipa
+
+      - name: Extract Unity binary + metadata
+        run: |
+          set -euo pipefail
+          rm -rf work && mkdir -p work
+          unzip -q input/KIPAS_FC.ipa -d work
+          APP=$(find work/Payload -maxdepth 1 -name "*.app" | head -n1)
+          echo "APP=$APP" >> "$GITHUB_ENV"
+          find "$APP" -name "UnityFramework" -type f -exec cp {} work/UnityFramework \;
+          find "$APP" -name "global-metadata.dat" -exec cp {} work/global-metadata.dat \;
+          ls -lh work/UnityFramework work/global-metadata.dat
+          # Encrypted binaries have no cstring section to walk — check before wasting a dump run.
+          python3 -c "
+          import sys
+          d=open('work/UnityFramework','rb').read(0x4000)
+          print('MH_MAGIC 64:', d[:4]==b'\xcf\xfa\xed\xfe')
+          "
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Run Il2CppDumper
+        run: |
+          set -euo pipefail
+          URL=$(curl -sL https://api.github.com/repos/Perfare/Il2CppDumper/releases/latest \
+                | python3 -c "import sys,json; a=json.load(sys.stdin)['assets']; print(next(x['browser_download_url'] for x in a if x['name'].endswith('.zip')))")
+          echo "release: $URL"
+          curl -fSL -o dumper.zip "$URL"
+          unzip -q dumper.zip -d dumper
+          ls dumper | head
+          dotnet dumper/Il2CppDumper.dll work/UnityFramework work/global-metadata.dat work/dump
+
+      - name: Filter the dump
+        run: |
+          set -euo pipefail
+          find work/dump -name "dump.cs" -o -name "*.cs" | head
+          DCS=$(find work/dump -name "dump.cs" | head -n1)
+          python3 scripts/grep_dump.py "$DCS" > docs/dump_report.txt
+          tail -n 40 docs/dump_report.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: il2cpp-dump
+          path: |
+            work/dump/**
+            docs/dump_report.txt

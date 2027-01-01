@@ -1,0 +1,9 @@
+Package: com.jackai.kipascheat
+Name: KipasCheat
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: KIPAS FC (com.kipas.localbeta) trainer — ball magnet, auto dribble, field rules
+Maintainer: JACK AI
+Author: JACK AI
+Section: Tweaks
+Depends: mobilesubstrate

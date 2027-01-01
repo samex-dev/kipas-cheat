@@ -1,0 +1,168 @@
+name: build-ipa
+
+# Builds KipasCheat.dylib, injects it into the KIPAS FC IPA, uploads a patched IPA + the raw dylib.
+#
+# Runs on any mix of runners. Default is three macOS images (the toolchain is native there);
+# add or swap in whatever labels you want, comma separated:
+#   macos-latest, macos-15, macos-14, macos-13, macos-26, ubuntu-latest
+# Unknown labels fail fast with "runner not found" — that is the only failure mode of a bad list.
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Direct download URL for the decrypted KIPAS_FC.ipa (blank => ./input/KIPAS_FC.ipa)"
+        required: false
+        default: ""
+      targets:
+        description: "Comma-separated runner labels"
+        required: false
+        default: "macos-14,macos-15,macos-latest"
+      dylib_path:
+        description: "LC_LOAD_DYLIB path written into the binary"
+        required: false
+        default: "@executable_path/Frameworks/KipasCheat.dylib"
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "Tweak.xm"
+      - "Makefile"
+      - "scripts/**"
+      - "tools/**"
+      - ".github/workflows/build.yml"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        name: Expand runner list
+        env:
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          set -euo pipefail
+          python3 - "$GITHUB_OUTPUT" <<'PY'
+          import json, os, sys
+          raw = (os.environ.get("TARGETS") or "").strip() or "macos-14,macos-15,macos-latest"
+          labels = [x.strip() for x in raw.split(",") if x.strip()]
+          with open(sys.argv[1], "a") as fh:
+              fh.write("matrix=" + json.dumps(labels) + "\n")
+          print("runners:", labels)
+          PY
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Obtain IPA
+        run: |
+          set -euo pipefail
+          mkdir -p input
+          if [ -n "${{ inputs.ipa_url }}" ]; then
+            curl -fSL --retry 3 -o input/KIPAS_FC.ipa "${{ inputs.ipa_url }}"
+          fi
+          if [ ! -f input/KIPAS_FC.ipa ]; then
+            echo "::error::No IPA. Pass ipa_url, or commit one at input/KIPAS_FC.ipa."
+            exit 1
+          fi
+          ls -lh input/KIPAS_FC.ipa
+          python3 -c "import zipfile,sys; z=zipfile.ZipFile('input/KIPAS_FC.ipa'); sys.exit(0 if any(n.startswith('Payload/') for n in z.namelist()) else 'not an IPA')"
+
+      # ---- macOS: native theos (Xcode clang + theos ldid) -------------------
+      - name: Cache theos
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: ~/theos
+          key: theos-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Set up Theos (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          chmod +x scripts/*.sh
+          ./scripts/setup-theos.sh
+
+      # ---- Linux: cross toolchain via the community action ------------------
+      - name: Set up Theos toolchain (Linux)
+        if: runner.os == 'Linux'
+        uses: Randomblock1/theos-action@v1
+
+      - name: Compile tweak
+        run: |
+          set -euo pipefail
+          echo "THEOS=${THEOS:-$HOME/theos}" >> "$GITHUB_ENV"
+          make clean || true
+          make FINALPACKAGE=1 DEBUG=0 || { echo "::group::retry without FINALPACKAGE"; make; echo "::endgroup::"; }
+          DYLIB=$(find .theos/obj -name 'KipasCheat.dylib' | head -n1)
+          [ -n "$DYLIB" ] || { echo "::error::no dylib produced"; exit 1; }
+          mkdir -p build && cp "$DYLIB" build/KipasCheat.dylib
+          ls -lh build/KipasCheat.dylib
+          file build/KipasCheat.dylib
+
+      - name: Package .deb (optional, needs dpkg)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          if command -v dpkg-deb >/dev/null; then
+            make package FINALPACKAGE=1
+            ls -lh packages/ || true
+          else
+            echo "dpkg-deb not present on this runner — skipping the jailbreak package"
+          fi
+
+      - name: Inject into IPA
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet "lief>=0.14" \
+            || python3 -m pip install --quiet --break-system-packages "lief>=0.14"
+          python3 tools/inject.py \
+            --ipa input/KIPAS_FC.ipa \
+            --dylib build/KipasCheat.dylib \
+            --out kipas_patched.ipa \
+            --dylib-path "${{ inputs.dylib_path || '@executable_path/Frameworks/KipasCheat.dylib' }}"
+
+      - name: Sanity check the load command
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import lief, zipfile, tempfile, os
+          with tempfile.TemporaryDirectory() as d:
+              zipfile.ZipFile('kipas_patched.ipa').extractall(d)
+              app = [f for f in os.listdir(os.path.join(d, 'Payload')) if f.endswith('.app')][0]
+              exe = os.path.join(d, 'Payload', app, app[:-4])
+              b = lief.parse(exe)
+              slices = list(b) if isinstance(b, lief.MachO.FatBinary) else [b]
+              libs = [c.name for c in slices[0].libraries]
+              assert '@executable_path/Frameworks/KipasCheat.dylib' in libs, libs
+              dylib = os.path.join(d, 'Payload', app, 'Frameworks', 'KipasCheat.dylib')
+              assert os.path.isfile(dylib), 'dylib missing from bundle'
+              print('dylib in bundle:', os.path.getsize(dylib), 'bytes')
+              print('load commands ok')
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kipas-ipa-${{ matrix.runner }}
+          path: kipas_patched.ipa
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kipas-dylib-${{ matrix.runner }}
+          path: build/KipasCheat.dylib
+
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: kipas-deb-${{ matrix.runner }}
+          path: packages/*.deb

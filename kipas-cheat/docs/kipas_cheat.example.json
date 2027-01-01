@@ -1,0 +1,35 @@
+{
+  "_comment": "Example only. Class/field names below are placeholders — replace every one with what docs/dump_report.txt shows for YOUR build of KIPAS FC.",
+  "assembly": "Assembly-CSharp.dll",
+
+  "player_namespace": "Game.Match",
+  "player_class": "PlayerController",
+  "player_instance_field": "Instance",
+
+  "ball_namespace": "Game.Match",
+  "ball_class": "BallController",
+  "ball_instance_field": "",
+
+  "defender_namespace": "Game.Match",
+  "defender_class": "PlayerController",
+
+  "dribble_enabled": true,
+  "dribble_method": "PerformDribble",
+  "dribble_argc": 1,
+  "dribble_cooldown_ms": 350,
+  "dribble_range": 6.5,
+
+  "magnet_enabled": true,
+  "magnet_hold_dist": 1.35,
+  "magnet_forward": 0.55,
+  "magnet_up": 0.12,
+
+  "rules_enabled": true,
+  "rules": [
+    { "target": "player", "field": "moveSpeed",        "type": "float", "mode": "mul", "value": 1.35, "enabled": true },
+    { "target": "player", "field": "stamina",          "type": "float", "mode": "set", "value": 100.0, "enabled": true },
+    { "target": "player", "field": "dribbleSkillLevel","type": "int",   "mode": "set", "value": 5,     "enabled": true }
+  ],
+
+  "tick_ms": 50
+}
