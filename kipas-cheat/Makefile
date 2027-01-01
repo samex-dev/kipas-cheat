@@ -12,7 +12,6 @@ KipasCheat_FILES = Tweak.xm \
                    src/klog.mm \
                    src/probe.cpp \
                    src/hook.cpp \
-                   src/traits.cpp \
                    src/menu.mm
 
 KipasCheat_CFLAGS = -fobjc-arc -std=c++17 -Isrc -O2 -Wno-unused-parameter -Wno-deprecated-declarations \
