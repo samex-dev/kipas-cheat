@@ -363,10 +363,30 @@ static NSString* kSavedFrameKey = @"kipas.button.frame";
 - (void)tick:(NSTimer*)t {
     if (self.overlay.hidden) [self ensureVisible];
     kipas_hook_install();   // lazy binding can overwrite the slot; cheap to re-assert
+
     Engine::Status s = engine().status();
-    self.statusLabel.text = [NSString stringWithFormat:@"engine:%s  player:%d ball:%d\ndribble:%d rules:%d\n%@",
-                             s.unity_bound ? "unity" : "glu(no bridge)", s.player_found, s.ball_found, s.dribble_ready, s.rules_applied,
-                             s.detail.empty() ? @"" : [NSString stringWithUTF8String:s.detail.c_str()]];
+
+    NSString* state = nil;
+    if (kipas_probe_running()) {
+        state = @"PROBE RUNNING — do not touch, wait";
+    } else {
+        const long long ms = kipas_probe_last_done_ms();
+        if (ms >= 0) {
+            state = [NSString stringWithFormat:@"probe DONE (%lld ms) — safe to close", ms];
+        }
+    }
+
+    if (state) {
+        self.statusLabel.text = [NSString stringWithFormat:@"%@\nengine:%s  ball:%d", state,
+                                                           s.unity_bound ? "unity" : "glu(no bridge)",
+                                                           s.ball_found];
+    } else {
+        self.statusLabel.text = [NSString stringWithFormat:@"engine:%s  player:%d ball:%d\ndribble:%d rules:%d\n%@",
+                                 s.unity_bound ? "unity" : "glu(no bridge)", s.player_found, s.ball_found,
+                                 s.dribble_ready, s.rules_applied,
+                                 s.detail.empty() ? @"" : [NSString stringWithUTF8String:s.detail.c_str()]];
+    }
+
     self.button.layer.borderColor = engine().master()
         ? [UIColor colorWithRed:0.20 green:0.85 blue:0.55 alpha:1.0].CGColor
         : [UIColor colorWithWhite:0.55 alpha:1.0].CGColor;
