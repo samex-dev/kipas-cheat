@@ -1,4 +1,4 @@
-# Paste this as: .github/workflows/phone.yml   (v4 — installs ldid, synchronous build log)
+# Paste this as: .github/workflows/phone.yml   (v5 — picks the right zip, installs ldid, sync log)
 # Unpacks kipas-cheat-repo.zip from the repo root. One job per runner label.
 name: kipas
 
@@ -6,13 +6,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "build-dylib | patched-ipa | dump"
+        description: "patched-ipa (final installable) | build-dylib | dump"
         required: true
-        default: "build-dylib"
+        default: "patched-ipa"
       ipa_url:
-        description: "direct download link to KIPAS_FC.ipa (needed for dump and patched-ipa)"
+        description: "direct link to the game IPA (already filled in — leave it alone)"
         required: false
-        default: ""
+        default: "https://fc.kipascommunity.com/download/ios"
       targets:
         description: "comma-separated runners — macos-latest,macos-26,macos-15,macos-14,macos-13,ubuntu-latest"
         required: false
@@ -38,6 +38,8 @@ jobs:
           labels = [x.strip() for x in raw.split(",") if x.strip()]
           if mode == "dump":
               labels = ["ubuntu-latest"]   # the names live in the binary, not on a Mac
+          if mode == "patched-ipa":
+              labels = labels[:1]          # one 112 MB IPA is plenty; four is 450 MB of noise
           with open(sys.argv[1], "a") as fh:
               fh.write("matrix=" + json.dumps(labels) + "\n")
           print("mode:", mode, "-> runners:", labels)
@@ -61,11 +63,20 @@ jobs:
           if [ -d kipas-cheat ]; then
             echo "SRC=kipas-cheat" >> "$GITHUB_ENV"
           else
-            Z=$(ls *.zip | head -n1)
+            # Dylib artifacts are zips too, and they sit in the same folder — pick the one that
+            # actually contains the project, not whatever ls happens to return first.
+            Z=""
+            for f in *.zip; do
+              [ -e "$f" ] || continue
+              if unzip -l "$f" | grep -qE '(^|/)Makefile$'; then Z="$f"; break; fi
+            done
+            if [ -z "$Z" ]; then echo "no project zip in the repo root"; ls -a; exit 1; fi
+            echo "project zip: $Z"
             unzip -q -o "$Z" -d .
             echo "SRC=$(ls -d */ | head -n1 | tr -d '/')" >> "$GITHUB_ENV"
           fi
           echo "project folder: $(ls -d */ | head -n1)"
+          test -f "$(ls -d */ | head -n1)/Makefile"
 
       - name: Environment
         run: |
@@ -195,9 +206,28 @@ jobs:
           path: KipasCheat.dylib
           if-no-files-found: error
 
+      - name: Report the deliverable
+        if: inputs.mode == 'patched-ipa'
+        run: |
+          set -euo pipefail
+          ls -l kipas_patched.ipa
+          sha256sum kipas_patched.ipa
+          {
+            echo "### patched IPA"
+            echo ""
+            echo "| field | value |"
+            echo "|---|---|"
+            echo "| file | kipas_patched.ipa |"
+            echo "| bytes | $(stat -c%s kipas_patched.ipa 2>/dev/null || stat -f%z kipas_patched.ipa) |"
+            echo "| sha256 | \`$(sha256sum kipas_patched.ipa | cut -d' ' -f1)\` |"
+            echo ""
+            echo "Sign it with KSign. Sign all binaries ON, remove injected dylibs OFF."
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/upload-artifact@v4
         if: inputs.mode == 'patched-ipa'
         with:
           name: kipas-patched-ipa-${{ matrix.runner }}
           path: kipas_patched.ipa
+          if-no-files-found: error
           if-no-files-found: error
