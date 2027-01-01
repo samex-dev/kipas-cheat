@@ -9,7 +9,6 @@
 #include "config_json.hpp"
 #include "klog.hpp"
 #include "probe.hpp"
-#include "traits.hpp"
 #include "hook.hpp"
 
 using namespace kipas;
@@ -47,8 +46,6 @@ static NSString* kSavedFrameKey = @"kipas.button.frame";
 @property (nonatomic, strong) UILabel* statusLabel;
 @property (nonatomic, strong) UILabel* speedLabel;
 @property (nonatomic, strong) UISwitch* masterSwitch;
-@property (nonatomic, strong) UISwitch* traitsSwitch;
-@property (nonatomic, strong) UILabel* traitsLabel;
 @property (nonatomic, strong) UISwitch* magnetSwitch;
 @property (nonatomic, strong) UISwitch* dribbleSwitch;
 @property (nonatomic, strong) UISwitch* rulesSwitch;
@@ -217,16 +214,10 @@ static NSString* kSavedFrameKey = @"kipas.button.frame";
     self.magnetSwitch = [UISwitch new];
     self.dribbleSwitch = [UISwitch new];
     self.rulesSwitch = [UISwitch new];
-    for (UISwitch* s in @[ self.masterSwitch, self.magnetSwitch, self.dribbleSwitch, self.rulesSwitch,
-                           self.traitsSwitch ]) {
+    for (UISwitch* s in @[ self.masterSwitch, self.magnetSwitch, self.dribbleSwitch, self.rulesSwitch ]) {
         s.onTintColor = [UIColor colorWithRed:0.20 green:0.85 blue:0.55 alpha:1.0];
         [s addTarget:self action:@selector(commit) forControlEvents:UIControlEventValueChanged];
     }
-    self.traitsSwitch = [UISwitch new];
-    self.traitsLabel = [self label:@"traits —" size:10 bold:NO];
-    self.traitsLabel.textColor = [UIColor colorWithWhite:0.65 alpha:1.0];
-    [self.traitsSwitch addTarget:self action:@selector(commit) forControlEvents:UIControlEventValueChanged];
-
     self.masterSwitch.on = engine().master();
 
     self.speedSlider = [UISlider new];
@@ -270,8 +261,6 @@ static NSString* kSavedFrameKey = @"kipas.button.frame";
         [self row:@"ball magnet" control:self.magnetSwitch],
         [self row:@"auto dribble" control:self.dribbleSwitch],
         [self row:@"field rules" control:self.rulesSwitch],
-        [self row:@"all traits" control:self.traitsSwitch],
-        self.traitsLabel,
         [self row:@"speed mult" control:self.speedSlider],
         self.speedLabel,
         self.statusLabel,
@@ -379,12 +368,6 @@ static NSString* kSavedFrameKey = @"kipas.button.frame";
 
     Engine::Status s = engine().status();
 
-    // Traits are re-written twice a second while the switch is on: the array is rebuilt
-    // between matches, so a one-shot write would silently stop applying.
-    if (self.traitsSwitch.on && engine().master()) {
-        const int n = kipas_traits_apply(4);
-        if (n >= 0) self.traitsLabel.text = [NSString stringWithFormat:@"traits %d", n];
-    }
 
     NSString* state = nil;
     const size_t seen = kipas_hook_distinct();
