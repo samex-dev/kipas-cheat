@@ -1,6 +1,5 @@
-# Paste this as: .github/workflows/phone.yml
-# One file, three jobs in one: dump the names, build the dylib, or build a patched IPA.
-# It unpacks kipas-cheat-repo.zip from the repo root, so nothing else needs to be uploaded.
+# Paste this as: .github/workflows/phone.yml   (v2 — Theos setup is inline, no script from the zip)
+# Unpacks kipas-cheat-repo.zip from the repo root. Builds on a free GitHub macOS runner.
 name: kipas
 
 on:
@@ -25,7 +24,7 @@ jobs:
       - name: Unpack the project zip
         run: |
           set -euo pipefail
-          ls
+          ls -a
           if [ -d kipas-cheat ]; then
             echo "SRC=kipas-cheat" >> "$GITHUB_ENV"
           else
@@ -34,6 +33,17 @@ jobs:
             echo "SRC=$(ls -d */ | head -n1 | tr -d '/')" >> "$GITHUB_ENV"
           fi
           echo "project folder: $(ls -d */ | head -n1)"
+
+      - name: Environment
+        run: |
+          set -x
+          uname -a
+          sw_vers || true
+          xcodebuild -version || true
+          xcrun --sdk iphoneos --show-sdk-path || true
+          make -v | head -n1 || true
+          python3 -V || true
+          git --version || true
 
       - uses: actions/setup-dotnet@v4
         if: inputs.mode == 'dump'
@@ -72,15 +82,35 @@ jobs:
         if: inputs.mode != 'dump'
         run: |
           set -euo pipefail
+          exec > >(tee "$GITHUB_WORKSPACE/build.log") 2>&1
           cd "$SRC"
-          chmod +x scripts/*.sh
-          ./scripts/setup-theos.sh
-          export THEOS="${THEOS:-$HOME/theos}"
+
+          export THEOS="$HOME/theos"
+          if [ ! -d "$THEOS/makefiles" ]; then
+            git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+          fi
+          chmod +x "$THEOS"/bin/* 2>/dev/null || true
+
+          if [ ! -d "$THEOS/sdks" ] || [ -z "$(ls -A "$THEOS/sdks" 2>/dev/null)" ]; then
+            git clone --depth 1 https://github.com/theos/sdks.git "$THEOS/sdks"
+          fi
+          echo "SDKs:"; ls "$THEOS/sdks"
+
+          # Theos signs the dylib with ldid at link time; give it the right host binary.
+          if [ ! -x "$THEOS/bin/ldid" ]; then
+            for cand in ldid_macosx_arm64 ldid_macosx_x86_64 ldid; do
+              if [ -x "$THEOS/bin/$cand" ]; then ln -sf "$cand" "$THEOS/bin/ldid"; echo "ldid -> $cand"; break; fi
+            done
+          fi
+          "$THEOS/bin/ldid" -v 2>&1 | head -n1 || echo "ldid not runnable"
+
+          make clean || true
           make FINALPACKAGE=1 || make
+
           DYLIB=$(find .theos/obj -name 'KipasCheat.dylib' | head -n1)
           [ -n "$DYLIB" ] || { echo "::error::the build produced no dylib"; exit 1; }
-          cp "$DYLIB" ../KipasCheat.dylib
-          ls -lh ../KipasCheat.dylib
+          cp "$DYLIB" "$GITHUB_WORKSPACE/KipasCheat.dylib"
+          ls -lh "$GITHUB_WORKSPACE/KipasCheat.dylib"
 
       - name: Patch the IPA
         if: inputs.mode == 'patched-ipa'
@@ -91,6 +121,13 @@ jobs:
             || python3 -m pip install --quiet --break-system-packages "lief>=0.14"
           python3 "$SRC/tools/inject.py" --ipa source.ipa --dylib KipasCheat.dylib --out kipas_patched.ipa
           ls -lh kipas_patched.ipa
+
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.mode != 'dump'
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: warn
 
       - uses: actions/upload-artifact@v4
         if: inputs.mode == 'dump'
