@@ -230,4 +230,3 @@ jobs:
           name: kipas-patched-ipa-${{ matrix.runner }}
           path: kipas_patched.ipa
           if-no-files-found: error
-          if-no-files-found: error
