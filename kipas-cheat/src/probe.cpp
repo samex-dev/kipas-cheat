@@ -255,6 +255,97 @@ bool read_cstr(uint64_t addr, char* out, size_t max) {
     return i > 0;
 }
 
+// An entry is only believed when its neighbours look like entries too. Log 4's heap
+// "hits" for BALL_CONTROL_SPEED were allocator noise (name=0xc8) — matching a pointer
+// value proves nothing on its own.
+bool entry_name(uint64_t entry, char* out, size_t max) {
+    uint64_t name_ptr = 0;
+    if (!read_mem(entry, &name_ptr, 8) || !name_ptr) return false;
+    if (!read_cstr(name_ptr, out, max)) return false;
+    const size_t n = strlen(out);
+    if (n < 2 || n > 40) return false;
+    for (size_t i = 0; i < n; ++i) {
+        const char c = out[i];
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                        c == '_' || c == '-' || c == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool entry_valid(uint64_t entry) {
+    char nm[41];
+    return entry_name(entry, nm, sizeof(nm));
+}
+
+void print_entry(uint64_t entry, int index) {
+    uint64_t pair[2] = {0, 0};
+    if (!read_mem(entry, pair, sizeof(pair))) return;
+    char nm[41];
+    if (!entry_name(entry, nm, sizeof(nm))) return;
+
+    const uint64_t value = pair[1];
+    char as_str[48];
+    if (value && read_cstr(value, as_str, sizeof(as_str)) && strlen(as_str) >= 2) {
+        bool printable = true;
+        for (const char* c = as_str; *c; ++c) {
+            if ((unsigned char)*c < 32 || (unsigned char)*c > 126) { printable = false; break; }
+        }
+        if (printable) {
+            kipas_log("probe:   [%+3d] %-30s -> \"%s\" (0x%llx)", index, nm, as_str,
+                      (unsigned long long)value);
+            return;
+        }
+    }
+    uint8_t bytes[16] = {};
+    const bool readable = value && read_mem(value, bytes, sizeof(bytes));
+    float f = 0.f;
+    int32_t i = 0;
+    if (readable) {
+        memcpy(&f, bytes, 4);
+        memcpy(&i, bytes, 4);
+    }
+    kipas_log("probe:   [%+3d] %-30s -> 0x%llx%s  f32=%.4f i32=%d", index, nm,
+              (unsigned long long)value, readable ? "" : " (unreadable)", (double)f, (int)i);
+    if (readable) hex_dump("value", value, bytes, sizeof(bytes));
+}
+
+// Eight qwords either side of a hit, each one classified. This is the "show me the
+// neighbourhood" fallback: it says whether the pointer sits in an array, a map node, or a
+// struct field, without needing the layout in advance.
+void annotate_window(uint64_t addr) {
+    kipas_log("probe:   window around 0x%llx", (unsigned long long)addr);
+    for (int k = -8; k <= 8; ++k) {
+        uint64_t v = 0;
+        const uint64_t at = addr + (uint64_t)(k * 8);
+        if (!read_mem(at, &v, 8)) {
+            kipas_log("probe:     %+3d 0x%llx unreadable", k, (unsigned long long)at);
+            continue;
+        }
+        if (!v) {
+            kipas_log("probe:     %+3d 0x%llx 0", k, (unsigned long long)at);
+            continue;
+        }
+        char str[40];
+        if (read_cstr(v, str, sizeof(str)) && strlen(str) >= 2) {
+            bool printable = true;
+            for (const char* c = str; *c; ++c) {
+                if ((unsigned char)*c < 32 || (unsigned char)*c > 126) { printable = false; break; }
+            }
+            if (printable) {
+                kipas_log("probe:     %+3d 0x%llx -> \"%s\"", k, (unsigned long long)at, str);
+                continue;
+            }
+        }
+        float f = 0.f;
+        int32_t i = 0;
+        memcpy(&f, &v, 4);
+        memcpy(&i, &v, 4);
+        kipas_log("probe:     %+3d 0x%llx 0x%llx  f32=%.4f i32=%d", k, (unsigned long long)at,
+                  (unsigned long long)v, (double)f, (int)i);
+    }
+}
+
 void probe_entries(uint64_t deadline) {
     uint64_t addrs[kEntryTargetCount];
     for (size_t i = 0; i < kEntryTargetCount; ++i) addrs[i] = image_absolute(kEntryTargets[i].off);
@@ -266,8 +357,10 @@ void probe_entries(uint64_t deadline) {
     RawHit hits[kEntryTargetCount * kMaxEntryHits];
     size_t hit_count[kEntryTargetCount] = {};
 
-    for_each_region(deadline, true, [&](vm_address_t base, const uint8_t* data, size_t len,
-                                        uint32_t) -> bool {
+    // Read-only regions included on purpose: after dyld's chained fixups, constant tables
+    // live in __DATA_CONST, which is not writable.
+    for_each_region(deadline, false, [&](vm_address_t base, const uint8_t* data, size_t len,
+                                         uint32_t) -> bool {
         if (len < 32) return false;
         const uint64_t* w = reinterpret_cast<const uint64_t*>(data);
         const size_t n = len / sizeof(uint64_t);
@@ -275,10 +368,11 @@ void probe_entries(uint64_t deadline) {
             const uint64_t v = w[i];
             for (size_t t = 0; t < kEntryTargetCount; ++t) {
                 if (v != addrs[t]) continue;
+                const uint64_t candidate = (uint64_t)base + i * 8;
                 if (hit_count[t] < kMaxEntryHits) {
-                    hits[t * kMaxEntryHits + hit_count[t]] = {(uint64_t)base + i * 8, t};
+                    hits[t * kMaxEntryHits + hit_count[t]] = {candidate, t};
+                    ++hit_count[t];
                 }
-                ++hit_count[t];
                 break;
             }
         }
@@ -286,41 +380,36 @@ void probe_entries(uint64_t deadline) {
     });
 
     for (size_t t = 0; t < kEntryTargetCount; ++t) {
-        const size_t shown = hit_count[t] < kMaxEntryHits ? hit_count[t] : kMaxEntryHits;
-        kipas_log("probe: entry %-24s hits=%zu", kEntryTargets[t].name, hit_count[t]);
-        for (size_t h = 0; h < shown; ++h) {
-            const uint64_t entry = hits[t * kMaxEntryHits + h].addr;
-            uint64_t pair[2] = {0, 0};
-            if (!read_mem(entry, pair, sizeof(pair))) {
-                kipas_log("probe:   entry 0x%llx unreadable", (unsigned long long)entry);
-                continue;
+        size_t valid = 0;
+        for (size_t h = 0; h < hit_count[t]; ++h) {
+            if (entry_valid(hits[t * kMaxEntryHits + h].addr)) ++valid;
+        }
+        kipas_log("probe: entry %-24s hits=%zu validated=%zu", kEntryTargets[t].name, hit_count[t],
+                  valid);
+        if (!valid) {
+            // No array-shaped hit. Rather than report nothing, annotate the raw surroundings
+            // so the next build can be written against a real layout instead of a guess.
+            for (size_t h = 0; h < hit_count[t] && h < 3; ++h) {
+                annotate_window(hits[t * kMaxEntryHits + h].addr);
             }
-            const uint64_t value = pair[1];
-            kipas_log("probe:   entry 0x%llx name=0x%llx value=0x%llx",
-                      (unsigned long long)entry, (unsigned long long)pair[0],
-                      (unsigned long long)value);
-
-            // neighbours: the table is a contiguous array, its order names the gameplay group
-            for (int k = -2; k <= 2; ++k) {
-                if (k == 0) continue;
-                uint64_t nptr = 0;
-                if (!read_mem(entry + (uint64_t)(k * 16), &nptr, 8) || !nptr) continue;
-                char nm[48];
-                if (read_cstr(nptr, nm, sizeof(nm))) {
-                    kipas_log("probe:   entry %+d -> %s", k, nm);
-                }
+            continue;
+        }
+        for (size_t h = 0; h < hit_count[t]; ++h) {
+            if (!entry_valid(hits[t * kMaxEntryHits + h].addr)) continue;
+            uint64_t entry = hits[t * kMaxEntryHits + h].addr;
+            // Walk to the head of the array, then print the whole run. The neighbours are
+            // what identify the gameplay group an entry belongs to.
+            int back = 0;
+            while (back < 32 && entry_valid(entry - 16)) {
+                entry -= 16;
+                ++back;
             }
-
-            if (!value) continue;
-            uint8_t dump[96] = {};
-            if (read_mem(value, dump, sizeof(dump))) {
-                hex_dump("value", value, dump, sizeof(dump));
-                dump_numbers(value, dump, sizeof(dump));
-            } else {
-                // some values are static consts in __DATA; a failed read is still information
-                uint8_t small[16] = {};
-                if (read_mem(value, small, sizeof(small))) hex_dump("value", value, small, sizeof(small));
-                else kipas_log("probe:   value 0x%llx unreadable", (unsigned long long)value);
+            int fwd = 0;
+            while (fwd < 160 && entry_valid(entry + (uint64_t)(fwd * 16))) ++fwd;
+            kipas_log("probe:   array @0x%llx  %d entries  (target at +%d)", (unsigned long long)entry,
+                      fwd, back);
+            for (int k = 0; k < fwd; ++k) {
+                print_entry(entry + (uint64_t)(k * 16), k - back);
             }
         }
     }
