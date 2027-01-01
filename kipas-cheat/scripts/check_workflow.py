@@ -32,6 +32,12 @@ problems = []
 
 if inputs['mode']['default'] != 'patched-ipa':
     problems.append(f"mode default is {inputs['mode']['default']!r}, want patched-ipa")
+raw = open('.github/workflows/phone.yml').read()
+if 'labels[:1]' in raw or 'labels[0]' in raw:
+    problems.append("a mode trims the runner list — JACK wants every runner, always")
+targets = inputs['targets']['default'].split(',')
+if len(targets) < 4:
+    problems.append(f"targets default only has {targets}, want all four macOS labels")
 if 'fc.kipascommunity.com' not in inputs['ipa_url']['default']:
     problems.append("ipa_url default is not the live game link")
 
