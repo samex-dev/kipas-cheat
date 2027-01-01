@@ -1,4 +1,4 @@
-# Paste this as: .github/workflows/phone.yml   (v3 — runner matrix, every macOS image)
+# Paste this as: .github/workflows/phone.yml   (v4 — installs ldid, synchronous build log)
 # Unpacks kipas-cheat-repo.zip from the repo root. One job per runner label.
 name: kipas
 
@@ -90,13 +90,22 @@ jobs:
           if [ ! -d "$THEOS/sdks" ] || [ -z "$(ls -A "$THEOS/sdks" 2>/dev/null)" ]; then
             git clone --depth 1 https://github.com/theos/sdks.git "$THEOS/sdks"
           fi
-          if [ ! -x "$THEOS/bin/ldid" ]; then
-            for cand in ldid_macosx_arm64 ldid_macosx_x86_64; do
-              if [ -x "$THEOS/bin/$cand" ]; then ln -sf "$cand" "$THEOS/bin/ldid"; echo "ldid -> $cand"; break; fi
-            done
-          fi
           echo "SDKs:"; ls "$THEOS/sdks"
-          "$THEOS/bin/ldid" -v 2>&1 | head -n1 || echo "ldid not runnable"
+
+          # Theos >= 2.x does not ship ldid in bin/ any more — it expects one on PATH,
+          # and the link step dies with "ldid: command not found" without it.
+          if ! command -v ldid >/dev/null 2>&1; then
+            brew install ldid 2>/dev/null || brew install ldid-procursus 2>/dev/null || true
+          fi
+          if ! command -v ldid >/dev/null 2>&1; then
+            echo "brew had no ldid — shimming codesign as ldid"
+            mkdir -p "$HOME/bin"
+            printf '#!/bin/sh\nfor a in "$@"; do case "$a" in -*) ;; *) f="$a";; esac; done\nexec codesign -f -s - "$f"\n' > "$HOME/bin/ldid"
+            chmod +x "$HOME/bin/ldid"
+            echo "$HOME/bin" >> "$GITHUB_PATH"
+          fi
+          echo "ldid at: $(command -v ldid || echo missing)"
+          ldid -v 2>&1 | head -n2 || true
           echo "THEOS=$THEOS" >> "$GITHUB_ENV"
 
       # ---- Linux: cross toolchain ------------------------------------------
@@ -140,14 +149,18 @@ jobs:
       - name: Build the dylib
         if: inputs.mode != 'dump'
         run: |
-          set -euo pipefail
-          exec > >(tee "$GITHUB_WORKSPACE/build.log") 2>&1
+          set -uo pipefail
+          LOG="$GITHUB_WORKSPACE/build.log"
+          : > "$LOG"
           cd "$SRC"
           export THEOS="${THEOS:-$HOME/theos}"
-          make clean || true
-          make FINALPACKAGE=1 || make
+          set +e
+          ( make clean; make FINALPACKAGE=1 || make ) 2>&1 | tee -a "$LOG"
+          RC=${PIPESTATUS[0]}
+          set -e
+          echo "make exit code: $RC"
           DYLIB=$(find .theos/obj -name 'KipasCheat.dylib' | head -n1)
-          [ -n "$DYLIB" ] || { echo "::error::the build produced no dylib"; exit 1; }
+          [ -n "$DYLIB" ] || { echo "::error::the build produced no dylib (make exit $RC)"; exit 1; }
           cp "$DYLIB" "$GITHUB_WORKSPACE/KipasCheat.dylib"
           ls -lh "$GITHUB_WORKSPACE/KipasCheat.dylib"
 
