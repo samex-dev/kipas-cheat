@@ -5,7 +5,28 @@ import sys
 
 import yaml
 
-d = yaml.safe_load(open('.github/workflows/phone.yml'))
+
+class Strict(yaml.SafeLoader):
+    """GitHub rejects duplicate keys; PyYAML silently keeps the last one. Catch it here."""
+
+
+def _no_duplicates(loader, node, deep=False):
+    mapping = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise ValueError(f"duplicate key in workflow: {key} (line {key_node.start_mark.line + 1})")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+Strict.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _no_duplicates)
+
+try:
+    d = yaml.load(open('.github/workflows/phone.yml'), Loader=Strict)
+except ValueError as exc:
+    print('   ', exc)
+    sys.exit(1)
 inputs = d[True]['workflow_dispatch']['inputs']
 problems = []
 
