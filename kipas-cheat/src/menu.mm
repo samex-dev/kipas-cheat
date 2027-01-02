@@ -374,10 +374,12 @@ static NSString* kSavedFrameKey = @"kipas.button.frame";
     if (!live) {
         t = [NSString stringWithFormat:@"trait lvl %d · off", self.traitLevel];
     } else if (written < 0) {
-        t = [NSString stringWithFormat:@"trait lvl %d · searching…", self.traitLevel];
+        t = [NSString stringWithFormat:@"trait lvl %d · sweep %d · %ldMB scanned", self.traitLevel,
+                                        kipas_traits_sweeps() + 1, kipas_traits_scanned_mb()];
     } else {
-        t = [NSString stringWithFormat:@"trait lvl %d · %d found · %d new", self.traitLevel,
-                                         kipas_traits_count(), written];
+        t = [NSString stringWithFormat:@"trait lvl %d · %d entries · %d written%@", self.traitLevel,
+                                        kipas_traits_count(), written,
+                                        kipas_traits_contest() >= 4 ? @" (game resets us)" : @""];
     }
     [self.traitsButton setTitle:t forState:UIControlStateNormal];
 }
