@@ -8,12 +8,44 @@ ok()   { printf '  \033[32mok\033[0m   %s\n' "$1"; }
 bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=1; }
 
 echo "[1] C++ compiles, host branch"
-g++ -std=c++17 -fsyntax-only -Isrc -Wall -Wextra -Werror -Wno-unused-parameter src/cheat.cpp src/il2cpp_api.cpp src/probe.cpp src/hook.cpp \
+g++ -std=c++17 -fsyntax-only -Isrc -Wall -Wextra -Werror -Wno-unused-parameter src/cheat.cpp src/il2cpp_api.cpp src/probe.cpp src/hook.cpp src/traits.cpp \
   && ok "host branch" || bad "host branch"
 
 echo "[2] C++ compiles, Apple branch (iOS-accurate mach stubs)"
 g++ -std=c++17 -fsyntax-only -D__APPLE__ -Itest/iosstub -Isrc -Wall -Wextra -Werror -Wno-unused-parameter \
-  src/cheat.cpp src/il2cpp_api.cpp src/probe.cpp src/hook.cpp && ok "apple branch" || bad "apple branch"
+  src/cheat.cpp src/il2cpp_api.cpp src/probe.cpp src/hook.cpp src/traits.cpp && ok "apple branch" || bad "apple branch"
+# traits.cpp must be in BOTH lists above: everything real in it is inside
+# #if defined(__APPLE__), so a host-only check verifies nothing but the stub.
+grep -q 'src/traits.cpp' <(sed -n '1,25p' scripts/verify.sh) || bad "traits.cpp not checked on either branch"
+
+echo "[12b] the trait scanner uses the submap-aware walker"
+# vm_region_64() reports the top-level arena mapping on iOS, not the committed heap inside it.
+# That single call is why v22 logged "found 0 array(s)" while the probe dumped the same block.
+code_only() { sed -e 's://.*::' -e '/^\s*\*/,/^\s*\*\//d' "$1"; }
+if code_only src/traits.cpp | grep -q 'vm_region_recurse_64' &&
+   ! code_only src/traits.cpp | grep -qE '(^|[^e_])vm_region_64\('; then
+  ok "vm_region_recurse_64 only"
+else bad "traits.cpp still uses vm_region_64 (misses the heap)"; fi
+if code_only src/traits.cpp | grep -qE 'region_writable\('; then
+  bad "submap-blind writability gate is back (refuses real heap writes)"
+else ok "writes authorised by vm_write alone"; fi
+
+echo "[13] trait scanner actually works, executed against a fake address space"
+t13="$(mktemp -d)"
+if g++ -std=c++17 -O1 -pthread -D__APPLE__ -Itest/iosstub -Isrc -Wall -Wextra -Werror -Wno-unused-parameter \
+     -o "$t13/ts" test/traits_scan.cpp src/traits.cpp 2>"$t13/cc"; then
+  if out="$("$t13/ts" 2>&1)"; then
+    echo "$out" | grep -v '^  ok' | sed 's/^/       /'
+    ok "traits scan test"
+  else
+    echo "$out" | sed 's/^/       /'
+    bad "traits scan test failed"
+  fi
+else
+  sed 's/^/       /' "$t13/cc" | head -20
+  bad "traits scan test did not build"
+fi
+rm -rf "$t13"
 
 echo "[3] no macOS-only mach calls leaked back in"
 if grep -nE '(^|[^a-z_])mach_vm_(read_overwrite|region_recurse)' src/*.cpp | grep -v '//' | grep -q .; then
