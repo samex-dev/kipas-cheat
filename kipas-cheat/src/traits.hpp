@@ -27,6 +27,17 @@ int kipas_traits_count(void);
 // Number of distinct trait arrays currently cached.
 int kipas_traits_arrays(void);
 
+// MB of writable memory read by the current/last sweep — the difference between "still
+// looking" and "looked everywhere and there is nothing there".
+long kipas_traits_scanned_mb(void);
+
+// Completed sweeps since the last reset.
+int kipas_traits_sweeps(void);
+
+// How many applies in a row had to write something: high means the game is overwriting us,
+// which is also proof that it reads these values.
+int kipas_traits_contest(void);
+
 #ifdef __cplusplus
 }
 #endif
