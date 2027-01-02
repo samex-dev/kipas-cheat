@@ -6,11 +6,19 @@
 //   - never write to a page that is not writable
 //   - never write a value outside 0..9 (a level, not a pointer)
 //   - re-validate on every apply, because the array is rebuilt between matches
+//
+// v20: the scan used to run on the calling thread (the menu's tick, i.e. the main thread)
+// every 0.5 s. Walking all writable memory that way blocks the screen thread and iOS kills
+// the app (0x8badf00d watchdog) — that is what crashed v17 on launch. Now the scan runs once
+// on a background queue, the array address is cached, and each apply only re-validates the
+// cached entries and writes. The main thread never waits on a scan.
 #include "traits.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 #include "klog.hpp"
 
@@ -18,6 +26,7 @@
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <mach/vm_region.h>
+#include <dispatch/dispatch.h>
 #endif
 
 namespace {
@@ -39,8 +48,14 @@ struct Slot {
     uint64_t level_ptr;
     int32_t level;
 };
+
+// Cache of the last array found. Guarded by g_lock: the background scan writes it once,
+// the main thread reads it on every apply.
 Slot g_slots[kMaxEntries];
 int g_count = 0;
+uint64_t g_array_base = 0;   // address of entry 0, used to re-validate the cache
+std::mutex g_lock;
+std::atomic<bool> g_scanning{false};
 
 #if defined(__APPLE__)
 
@@ -104,13 +119,15 @@ bool region_writable(uint64_t addr) {
 }
 
 // Walks writable memory looking for pointers to the bootstrap names, then grows each hit
-// into a full run of entries. Returns the number of slots cached.
-int scan_locked(void) {
+// into a full run of entries. Builds into locals and publishes under the lock at the end,
+// so the main thread never sees a half-written cache. Runs on a background queue.
+void scan_locked(void) {
     uint64_t boot[kBootstrapCount];
     for (size_t i = 0; i < kBootstrapCount; ++i) boot[i] = image_base() + kBootstrapOffsets[i];
 
     int best_count = 0;
     Slot best[kMaxEntries];
+    uint64_t best_base = 0;
 
     vm_address_t addr = 0;
     while (true) {
@@ -152,6 +169,7 @@ int scan_locked(void) {
                     while (n < kMaxEntries && read_entry(entry + (uint64_t)(n * 16), &run[n])) ++n;
                     if (n >= kMinRunLength && n > best_count) {
                         best_count = n;
+                        best_base = entry;
                         memcpy(best, run, sizeof(Slot) * (size_t)n);
                     }
                 }
@@ -163,44 +181,112 @@ int scan_locked(void) {
         addr = next;
     }
 
+    std::lock_guard<std::mutex> lk(g_lock);
     if (best_count >= kMinRunLength) {
         memcpy(g_slots, best, sizeof(Slot) * (size_t)best_count);
         g_count = best_count;
+        g_array_base = best_base;
     }
-    return g_count;
+}
+
+// True when the cached array still looks like a trait array: entry 0's name still resolves
+// and every level pointer still reads a small integer in writable memory. Cheap — a handful
+// of reads — so it is safe on the main thread every tick.
+bool validate_cache(void) {
+    std::lock_guard<std::mutex> lk(g_lock);
+    if (g_count < kMinRunLength || !g_array_base) return false;
+
+    uint64_t pair[2] = {0, 0};
+    if (!read_mem(g_array_base, pair, sizeof(pair))) return false;
+    char name[48];
+    if (!read_cstr(pair[0], name, sizeof(name))) return false;
+    const size_t n = strlen(name);
+    if (n < 4 || n > 40) return false;
+    for (size_t i = 0; i < n; ++i) {
+        const char c = name[i];
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        if (!ok) return false;
+    }
+
+    for (int i = 0; i < g_count; ++i) {
+        int32_t lv = 0;
+        if (!read_mem(g_slots[i].level_ptr, &lv, sizeof(lv))) return false;
+        if (lv < 0 || lv > 9) return false;
+        if (!region_writable(g_slots[i].level_ptr)) return false;
+    }
+    return true;
+}
+
+// Kicks off one background scan. If a scan is already running, does nothing.
+void scan_async(void) {
+    bool expected = false;
+    if (!g_scanning.compare_exchange_strong(expected, true)) return;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        scan_locked();
+        g_scanning.store(false);
+    });
 }
 
 #endif  // __APPLE__
 
 }  // namespace
 
-extern "C" void kipas_traits_reset(void) { g_count = 0; }
+extern "C" void kipas_traits_reset(void) {
+    std::lock_guard<std::mutex> lk(g_lock);
+    g_count = 0;
+    g_array_base = 0;
+}
 
-extern "C" int kipas_traits_count(void) { return g_count; }
+extern "C" int kipas_traits_count(void) {
+    std::lock_guard<std::mutex> lk(g_lock);
+    return g_count;
+}
 
 extern "C" int kipas_traits_apply(int level) {
     if (level < 0) level = 0;
     if (level > 9) level = 9;
 
 #if defined(__APPLE__)
-    if (g_count == 0 && scan_locked() == 0) return -1;
+    // Fast path: cached array still valid -> just write. Slow path: cache is stale, so
+    // start one background scan and report "not yet" — the next tick will pick it up.
+    if (!validate_cache()) {
+        {
+            std::lock_guard<std::mutex> lk(g_lock);
+            g_count = 0;
+            g_array_base = 0;
+        }
+        scan_async();
+        return -1;
+    }
+
+    // Copy the pointers out under the lock, then write without holding it.
+    Slot targets[kMaxEntries];
+    int count = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_lock);
+        count = g_count;
+        memcpy(targets, g_slots, sizeof(Slot) * (size_t)count);
+    }
 
     int written = 0;
-    for (int i = 0; i < g_count; ++i) {
-        Slot fresh;
+    for (int i = 0; i < count; ++i) {
+        int32_t cur = 0;
         // re-read every time: the array is rebuilt between matches and a stale pointer
         // would write into whatever now lives at that address
-        if (!read_mem(g_slots[i].level_ptr, &fresh.level, sizeof(fresh.level))) continue;
-        if (fresh.level < 0 || fresh.level > 9) continue;
-        if (!region_writable(g_slots[i].level_ptr)) continue;
-        if (fresh.level == level) continue;
-        *reinterpret_cast<volatile int32_t*>(g_slots[i].level_ptr) = level;
-        g_slots[i].level = level;
-        ++written;
+        if (!read_mem(targets[i].level_ptr, &cur, sizeof(cur))) continue;
+        if (cur < 0 || cur > 9) continue;
+        if (!region_writable(targets[i].level_ptr)) continue;
+        if (cur == level) continue;
+        int32_t v = level;
+        // vm_write reports an error instead of faulting if the address went bad.
+        if (vm_write(mach_task_self(), (vm_address_t)targets[i].level_ptr, (vm_address_t)&v,
+                     sizeof(v)) == KERN_SUCCESS) {
+            ++written;
+        }
     }
     return written;
 #else
-    kipas_log("traits: host build — nothing to write (%d entries cached)", g_count);
+    kipas_log("traits: host build — nothing to write (%d entries cached)", kipas_traits_count());
     return -1;
 #endif
 }
