@@ -10,6 +10,7 @@
 #include "klog.hpp"
 #include "probe.hpp"
 #include "hook.hpp"
+#include "traits.hpp"
 
 using namespace kipas;
 
@@ -49,6 +50,8 @@ static NSString* kSavedFrameKey = @"kipas.button.frame";
 @property (nonatomic, strong) UISwitch* magnetSwitch;
 @property (nonatomic, strong) UISwitch* dribbleSwitch;
 @property (nonatomic, strong) UISwitch* rulesSwitch;
+@property (nonatomic, strong) UISwitch* traitsSwitch;
+@property (nonatomic, strong) UILabel* traitsLabel;
 @property (nonatomic, strong) UISlider* speedSlider;
 @property (nonatomic, strong) NSTimer* timer;
 @property (nonatomic, assign) BOOL warnedNoScene;
@@ -214,7 +217,10 @@ static NSString* kSavedFrameKey = @"kipas.button.frame";
     self.magnetSwitch = [UISwitch new];
     self.dribbleSwitch = [UISwitch new];
     self.rulesSwitch = [UISwitch new];
-    for (UISwitch* s in @[ self.masterSwitch, self.magnetSwitch, self.dribbleSwitch, self.rulesSwitch ]) {
+    self.traitsSwitch = [UISwitch new];
+    self.traitsLabel = [self label:@"traits —" size:10 bold:NO];
+    self.traitsLabel.textColor = [UIColor colorWithWhite:0.65 alpha:1.0];
+    for (UISwitch* s in @[ self.masterSwitch, self.magnetSwitch, self.dribbleSwitch, self.rulesSwitch, self.traitsSwitch ]) {
         s.onTintColor = [UIColor colorWithRed:0.20 green:0.85 blue:0.55 alpha:1.0];
         [s addTarget:self action:@selector(commit) forControlEvents:UIControlEventValueChanged];
     }
@@ -261,6 +267,8 @@ static NSString* kSavedFrameKey = @"kipas.button.frame";
         [self row:@"ball magnet" control:self.magnetSwitch],
         [self row:@"auto dribble" control:self.dribbleSwitch],
         [self row:@"field rules" control:self.rulesSwitch],
+        [self row:@"all traits" control:self.traitsSwitch],
+        self.traitsLabel,
         [self row:@"speed mult" control:self.speedSlider],
         self.speedLabel,
         self.statusLabel,
@@ -365,6 +373,14 @@ static NSString* kSavedFrameKey = @"kipas.button.frame";
 - (void)tick:(NSTimer*)t {
     if (self.overlay.hidden) [self ensureVisible];
     kipas_hook_install();   // lazy binding can overwrite the slot; cheap to re-assert
+
+    // Traits are re-written twice a second while the switch is on: the array is rebuilt
+    // between matches, so a one-shot write would silently stop applying. The scan itself
+    // runs on a background queue (see traits.cpp) — this call only validates and writes.
+    if (self.traitsSwitch.on && engine().master()) {
+        const int n = kipas_traits_apply(4);
+        if (n >= 0) self.traitsLabel.text = [NSString stringWithFormat:@"traits %d", n];
+    }
 
     Engine::Status s = engine().status();
 
