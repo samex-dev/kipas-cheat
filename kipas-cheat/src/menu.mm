@@ -51,7 +51,10 @@ static NSString* kSavedFrameKey = @"kipas.button.frame";
 @property (nonatomic, strong) UISwitch* dribbleSwitch;
 @property (nonatomic, strong) UISwitch* rulesSwitch;
 @property (nonatomic, strong) UISwitch* traitsSwitch;
-@property (nonatomic, strong) UILabel* traitsLabel;
+// Doubles as the readout and the control: tap it to cycle the level that gets written.
+// A slider would have made the panel taller than the screen, this costs no rows.
+@property (nonatomic, strong) UIButton* traitsButton;
+@property (nonatomic, assign) int traitLevel;
 @property (nonatomic, strong) UISlider* speedSlider;
 @property (nonatomic, strong) NSTimer* timer;
 @property (nonatomic, assign) BOOL warnedNoScene;
@@ -218,8 +221,15 @@ static NSString* kSavedFrameKey = @"kipas.button.frame";
     self.dribbleSwitch = [UISwitch new];
     self.rulesSwitch = [UISwitch new];
     self.traitsSwitch = [UISwitch new];
-    self.traitsLabel = [self label:@"traits —" size:10 bold:NO];
-    self.traitsLabel.textColor = [UIColor colorWithWhite:0.65 alpha:1.0];
+    self.traitLevel = 5;   // one above what log 7 and log 8 both showed already set
+    self.traitsButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.traitsButton.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:10 weight:UIFontWeightRegular];
+    self.traitsButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    [self.traitsButton setTitleColor:[UIColor colorWithWhite:0.65 alpha:1.0]
+                            forState:UIControlStateNormal];
+    [self.traitsButton addTarget:self action:@selector(cycleTraitLevel)
+                forControlEvents:UIControlEventTouchUpInside];
+    [self readoutTraits:NO written:0];
     for (UISwitch* s in @[ self.masterSwitch, self.magnetSwitch, self.dribbleSwitch, self.rulesSwitch, self.traitsSwitch ]) {
         s.onTintColor = [UIColor colorWithRed:0.20 green:0.85 blue:0.55 alpha:1.0];
         [s addTarget:self action:@selector(commit) forControlEvents:UIControlEventValueChanged];
@@ -268,7 +278,7 @@ static NSString* kSavedFrameKey = @"kipas.button.frame";
         [self row:@"auto dribble" control:self.dribbleSwitch],
         [self row:@"field rules" control:self.rulesSwitch],
         [self row:@"all traits" control:self.traitsSwitch],
-        self.traitsLabel,
+        self.traitsButton,
         [self row:@"speed mult" control:self.speedSlider],
         self.speedLabel,
         self.statusLabel,
@@ -357,6 +367,31 @@ static NSString* kSavedFrameKey = @"kipas.button.frame";
     });
 }
 
+// The trait readout is also the control (see cycleTraitLevel), so it has to stay on one
+// line: target level, how many entries are cached, how many the game let us change.
+- (void)readoutTraits:(BOOL)live written:(int)written {
+    NSString* t = nil;
+    if (!live) {
+        t = [NSString stringWithFormat:@"trait lvl %d · off", self.traitLevel];
+    } else if (written < 0) {
+        t = [NSString stringWithFormat:@"trait lvl %d · searching…", self.traitLevel];
+    } else {
+        t = [NSString stringWithFormat:@"trait lvl %d · %d found · %d new", self.traitLevel,
+                                         kipas_traits_count(), written];
+    }
+    [self.traitsButton setTitle:t forState:UIControlStateNormal];
+}
+
+// 4 was already sitting in memory in both log 7 and log 8, which made the v20 write a
+// no-op. Cycling lets a match test real changes: 0 should take abilities away, 5+ should
+// add them. It writes straight away instead of waiting for the next tick.
+- (void)cycleTraitLevel {
+    self.traitLevel = (self.traitLevel + 1) % 10;
+    const BOOL live = self.traitsSwitch.on && engine().master();
+    const int n = live ? kipas_traits_apply(self.traitLevel) : -1;
+    [self readoutTraits:live written:n];
+}
+
 - (void)dumpHooks {
     kipas_hook_install();          // make sure it is still bound
     kipas_hook_dump();
@@ -375,11 +410,14 @@ static NSString* kSavedFrameKey = @"kipas.button.frame";
     kipas_hook_install();   // lazy binding can overwrite the slot; cheap to re-assert
 
     // Traits are re-written twice a second while the switch is on: the array is rebuilt
-    // between matches, so a one-shot write would silently stop applying. The scan itself
-    // runs on a background queue (see traits.cpp) — this call only validates and writes.
+    // between matches, and the game may well overwrite our value, which is exactly the
+    // signal that it reads it. The scan itself runs on a background queue (see traits.cpp)
+    // — this call only validates and writes.
     if (self.traitsSwitch.on && engine().master()) {
-        const int n = kipas_traits_apply(4);
-        if (n >= 0) self.traitsLabel.text = [NSString stringWithFormat:@"traits %d", n];
+        const int n = kipas_traits_apply(self.traitLevel);
+        [self readoutTraits:YES written:n];
+    } else {
+        [self readoutTraits:NO written:0];
     }
 
     Engine::Status s = engine().status();
