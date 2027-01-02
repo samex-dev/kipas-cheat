@@ -18,15 +18,20 @@ g++ -std=c++17 -fsyntax-only -D__APPLE__ -Itest/iosstub -Isrc -Wall -Wextra -Wer
 # #if defined(__APPLE__), so a host-only check verifies nothing but the stub.
 grep -q 'src/traits.cpp' <(sed -n '1,25p' scripts/verify.sh) || bad "traits.cpp not checked on either branch"
 
+tmp_v="$(mktemp -d)"
+trap 'rm -rf "$tmp_v"' EXIT
 echo "[12b] the trait scanner uses the submap-aware walker"
 # vm_region_64() reports the top-level arena mapping on iOS, not the committed heap inside it.
 # That single call is why v22 logged "found 0 array(s)" while the probe dumped the same block.
-code_only() { sed -e 's://.*::' -e '/^\s*\*/,/^\s*\*\//d' "$1"; }
-if code_only src/traits.cpp | grep -q 'vm_region_recurse_64' &&
-   ! code_only src/traits.cpp | grep -qE '(^|[^e_])vm_region_64\('; then
+# Write to a file and grep the FILE: `code_only ... | grep -q` makes grep exit on the first
+# match, sed then dies of SIGPIPE, and `set -o pipefail` turns that success into a failure.
+code_only() { sed -e 's://.*::' -e '/^\s*\*/,/^\s*\*\//d' "$1" > "$tmp_v/traits.code"; }
+code_only src/traits.cpp
+if grep -q 'vm_region_recurse_64' "$tmp_v/traits.code" &&
+   ! grep -qE '(^|[^e_])vm_region_64\(' "$tmp_v/traits.code"; then
   ok "vm_region_recurse_64 only"
 else bad "traits.cpp still uses vm_region_64 (misses the heap)"; fi
-if code_only src/traits.cpp | grep -qE 'region_writable\('; then
+if grep -qE 'region_writable\(' "$tmp_v/traits.code"; then
   bad "submap-blind writability gate is back (refuses real heap writes)"
 else ok "writes authorised by vm_write alone"; fi
 
