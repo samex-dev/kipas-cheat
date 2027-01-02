@@ -79,6 +79,7 @@ struct Slot {
     uint64_t level_ptr;
     int32_t level;
     int log_left;      // write-log budget for this slot
+    uint32_t prot;     // protection of the page holding level_ptr
 };
 
 struct Array {
@@ -129,6 +130,23 @@ bool read_cstr(uint64_t addr, char* out, size_t max) {
     return i >= 3;
 }
 
+// The protection bits of the page holding `addr`, from the SUBMAP-AWARE call. Reported with
+// every cached block: a block in r-- pages can be found but never written, and that is a
+// different problem (chase the writer / find the writable copy) from "the game ignores it".
+uint32_t region_prot_at(uint64_t addr) {
+    vm_address_t a = (vm_address_t)addr;
+    vm_size_t size = 0;
+    vm_region_submap_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+    natural_t depth = 0;
+    if (vm_region_recurse_64(mach_task_self(), &a, &size, &depth,
+                             reinterpret_cast<vm_region_recurse_info_t>(&info), &count) !=
+        KERN_SUCCESS) {
+        return 0;
+    }
+    return info.protection;
+}
+
 bool name_is_trait(uint64_t ptr, uint64_t lo, uint64_t hi) {
     if (ptr >= lo && ptr < hi) return true;
     const uint64_t base = lo - kTraitNameLo;
@@ -154,6 +172,7 @@ bool read_entry(uint64_t at, uint64_t lo, uint64_t hi, Slot* out) {
     out->level_ptr = pair[1];
     out->level = level;
     out->log_left = kWriteLogCap;
+    out->prot = region_prot_at(pair[1]);
     return true;
 }
 
@@ -191,7 +210,7 @@ void scan_slice(void) {
     Array found[kMaxArrays];
     int found_count = 0;
     int matches = 0;
-    size_t mb = 0;
+    size_t bytes = 0;
     size_t regions = 0;
     uint64_t cursor = g_walk_addr;
     bool finished = false;
@@ -215,14 +234,16 @@ void scan_slice(void) {
         cursor = (uint64_t)addr;
         ++regions;
 
-        // Readable AND writable is where a live trait block lives; the read-only hit we saw
-        // in log 8 was a name->name table, not a level array. The image itself is skipped:
-        // its pointers are the names, not holders of them, and re-reading 110 MB per pass is
-        // what burned the first probe's budget.
+        // READ only, deliberately. v23 also required WRITE and found 0 arrays while the probe
+        // — same walk, READ only — dumped the blocks at 0x16bba2540 and 0x16b7426d0, so those
+        // pages are mapped without a write bit (file-backed copy). Detection and writing are
+        // separate questions now: the shape test (trait name + value in 0..9) decides whether
+        // something is a block, and vm_write's return value decides whether it is our block.
+        // The image itself is still skipped: its tables map names to NAMES, not to levels.
         const bool overlaps_image =
             (uint64_t)addr < base + kImageSpan && (uint64_t)addr + region_size > base;
-        const bool usable = (info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE) &&
-                            region_size < (2ull << 30) && (!overlaps_image || g_widen);
+        const bool usable = (info.protection & VM_PROT_READ) && region_size < (2ull << 30) &&
+                            (!overlaps_image || g_widen);
 
         if (usable) {
             const vm_address_t end = addr + region_size;
@@ -236,7 +257,7 @@ void scan_slice(void) {
                         KERN_SUCCESS || got < 16) {
                     continue;   // guard page or unmapped subrange: skip this chunk only
                 }
-                mb += got / (1024 * 1024);
+                bytes += got;
                 for (uint64_t off = 0; off + 16 <= got; off += 8) {
                     uint64_t word = 0;
                     memcpy(&word, data + off, 8);
@@ -283,7 +304,7 @@ void scan_slice(void) {
     int slots = 0;
     for (int i = 0; i < g_num_arrays; ++i) slots += g_arrays[i].count;
     g_total_slots = slots;
-    g_sweep_mb += mb;
+    g_sweep_mb += bytes / (1024 * 1024);
     g_scanned_mb = g_sweep_mb;   // cumulative for the sweep in progress, so the UI can watch it
     g_matches = matches;
 
@@ -294,11 +315,11 @@ void scan_slice(void) {
         g_sweep_mb = 0;
         if (g_num_arrays == 0) g_next_allowed_ms = now + kRetryDelayMs;
         kipas_log("traits: sweep %d done — %zu regions, %zu MB, %d name ptrs, %d array(s), %d entries",
-                  g_sweeps, regions, mb, matches, g_num_arrays, slots);
+                  g_sweeps, regions, bytes / (1024 * 1024), matches, g_num_arrays, slots);
     } else {
         g_walk_addr = cursor;   // resume on the next call
-        kipas_log("traits: slice — %zu MB so far, %d name ptrs, %d array(s) (resume @0x%llx)", mb,
-                  matches, g_num_arrays, (unsigned long long)cursor);
+        kipas_log("traits: slice — %zu MB so far, %d name ptrs, %d array(s) (resume @0x%llx)",
+                  bytes / (1024 * 1024), matches, g_num_arrays, (unsigned long long)cursor);
     }
     if (g_num_arrays > 0) g_reported = false;
 }
@@ -448,15 +469,20 @@ extern "C" int kipas_traits_apply(int level) {
         char name[48];
         for (int a = 0; a < n_arrays && a < 12; ++a) {
             read_cstr(targets[a].slots[0].name_ptr, name, sizeof(name));
-            kipas_log("traits: array %d @0x%llx  %d entries  starts with %s", a,
-                      (unsigned long long)targets[a].base, targets[a].count, name);
+            kipas_log("traits: array %d @0x%llx  %d entries  starts with %s  namepage prot=%x "
+                      "(w=%d r=%d)",
+                      a, (unsigned long long)targets[a].base, targets[a].count, name,
+                      (unsigned)targets[a].slots[0].prot,
+                      (targets[a].slots[0].prot & 2) ? 1 : 0,
+                      (targets[a].slots[0].prot & 1) ? 1 : 0);
             for (int i = 0; i < targets[a].count && i < 10; ++i) {
                 read_cstr(targets[a].slots[i].name_ptr, name, sizeof(name));
                 int32_t live = -1;
                 read_mem(targets[a].slots[i].level_ptr, &live, sizeof(live));
-                kipas_log("traits:   [%d] %-30s lvl=%d live=%d  value@0x%llx", i, name,
+                kipas_log("traits:   [%d] %-30s lvl=%d live=%d  value@0x%llx prot=%x", i, name,
                           targets[a].slots[i].level, live,
-                          (unsigned long long)targets[a].slots[i].level_ptr);
+                          (unsigned long long)targets[a].slots[i].level_ptr,
+                          (unsigned)targets[a].slots[i].prot);
             }
         }
     }
@@ -518,10 +544,11 @@ extern "C" int kipas_traits_apply(int level) {
             }
         }
     }
-    static bool refused_logged = false;
-    if (refused > 0 && !refused_logged) {
-        refused_logged = true;
-        kipas_log("traits: %d of these pages refused the write — not writable after all", refused);
+    static int last_reported = -1;
+    if (refused > 0 && refused != last_reported) {
+        last_reported = refused;
+        kipas_log("traits: %d entries REFUSED the write (read-only pages) and %d were accepted — "
+                  "found blocks include a display copy, need the writable one", refused, written);
     }
     return written;
 #else
